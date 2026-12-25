@@ -1,0 +1,606 @@
+// TableTurn Release 1.0 - Bowlful Kitchens (BRD LV/DEL/BRD/2026-144)
+// Schema aligned to BRD sections 5-12, section 11 (business rules) and
+// Annexure A.2/A.3 (multi-tenant platform). See DATABASE_SCHEMA.md for the
+// requirement-by-requirement mapping.
+//
+// Tenant = one food company (Annexure A.2). Outlet = one kitchen
+// (HSR Layout / Whitefield; the platform API calls kitchens "outlets").
+// Every aggregate root carries tenantId (or reaches it through a
+// tenant-owned parent), so another company's record is scoped out and the
+// API returns "not found" (BRD section 12.1, Annexure A.2).
+//
+// BRD section 11.6 "Nothing is deleted": all foreign keys are
+// onDelete: Restrict. Operational state changes use flags / status /
+// timestamps, never deletion of business rows.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------------------ enums
+
+/// Existing Bowlful Fit extension - kept for backward compatibility.
+enum BaseVariant {
+  REGULAR
+  LESS_OIL
+}
+
+/// BRD section 6 roles. One login per person, tied to one role (R1).
+enum Role {
+  ADMINISTRATOR
+  SHIFT_LEAD
+  ORDER_DESK
+  STATION
+  PACKER
+  HEAD_CHEF
+  VIEWER
+}
+
+/// Annexure A.3 order channels. WEBSITE / PHONE / APP are the Bowlful
+/// channels (BRD section 5.1, R8/R9); COUNTER / TABLE_QR are the fixed
+/// platform channels.
+enum OrderSource {
+  WEBSITE
+  PHONE
+  APP
+  COUNTER
+  TABLE_QR
+}
+
+/// Order lifecycle. Illegal moves are refused by the API (Annexure A.3);
+/// the allowed chain is in DATABASE_SCHEMA.md section 4.2.
+enum OrderStatus {
+  PLACED
+  ACCEPTED
+  PREPARING
+  READY_TO_PACK
+  PACKED
+  HANDED_OVER
+  CANCELLED
+}
+
+/// One station part of an order (R13/R14). An order is READY_TO_PACK only
+/// when every ticket is READY.
+enum TicketStatus {
+  PENDING
+  IN_PROGRESS
+  READY
+  CANCELLED
+}
+
+/// BRD section 11.5 cancellation reasons (+ free-text note on Order).
+enum CancellationReason {
+  GUEST
+  APP
+  ITEM_SOLD_OUT
+  KITCHEN_DELAY
+  OTHER
+}
+
+enum MenuImportStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+/// Per-row outcome of the one-time menu load (R24/R25, section 12.8).
+enum MenuImportRowStatus {
+  INSERTED
+  UPDATED
+  SKIPPED
+  NEEDS_REVIEW
+  FAILED
+}
+
+// ---------------------------------------------------------------- tenancy
+
+model Tenant {
+  id        String   @id @default(cuid())
+  slug      String   @unique
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  outlets       Outlet[]
+  brands        Brand[]
+  stations      Station[]
+  basePreps     BasePrep[]
+  users         User[]
+  diningTables  DiningTable[]
+  orders        Order[]
+  outletBrands  OutletBrand[]
+  importBatches MenuImportBatch[]
+}
+
+/// One kitchen (BRD R1/R2, section 6). Platform API: "outlet".
+model Outlet {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  slug      String // e.g. hsr-layout, whitefield
+  name      String
+  address   String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  outletBrands OutletBrand[]
+  baseAvail    BasePrepOutletAvailability[]
+  users        User[]
+  diningTables DiningTable[]
+  orders       Order[]
+
+  @@unique([tenantId, slug])
+  @@index([tenantId])
+}
+
+/// Brand set up once per tenant, used by all kitchens (R2).
+model Brand {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  slug      String
+  name      String
+  colorHex  String? // shown large on the packing screen (R17)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  dishes         Dish[]
+  outletBrands   OutletBrand[]
+  orders         Order[]
+  brandBasePreps BrandBasePrep[]
+
+  @@unique([tenantId, slug])
+  @@index([tenantId])
+}
+
+/// R2: a kitchen can stop a brand for the day. One row per outlet+brand;
+/// isActive=false hides that brand at that outlet only.
+model OutletBrand {
+  id          String    @id @default(cuid())
+  tenantId    String
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  outletId    String
+  outlet      Outlet    @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  brandId     String
+  brand       Brand     @relation(fields: [brandId], references: [id], onDelete: Restrict)
+  isActive    Boolean   @default(true)
+  stoppedAt   DateTime?
+  stoppedById String?
+  stoppedBy   User?     @relation("OutletBrandStoppedBy", fields: [stoppedById], references: [id], onDelete: Restrict)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([outletId, brandId])
+  @@index([tenantId, outletId])
+}
+
+/// Kitchen station (R5/R13, section 6): CURRY, WOK, GRILL, FRY, TAWA,
+/// BIRYANI, COLD. File aliases (Gravy, Chinese, Tandoor...) are normalised
+/// to these codes at import time (BRD section 8, DATABASE_SCHEMA.md §6).
+model Station {
+  id           String   @id @default(cuid())
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  code         String
+  name         String
+  displayOrder Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  basePreps BasePrep[]
+  tickets   KitchenTicket[]
+  users     User[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+}
+
+/// Shared base preparation (R5 - "the core of this client"): belongs to
+/// exactly one station and can be used by dishes of several brands.
+/// Brands link to it directly via BrandBasePrep (e.g. the one common
+/// VEG_MINI record linked from Bowlful, WrapStreet and Desi Dabba);
+/// dishes link to it via DishBasePrep. Sold-out is NOT stored here or on
+/// BrandBasePrep - see BasePrepOutletAvailability (per outlet, not per brand).
+model BasePrep {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  stationId String
+  station   Station  @relation(fields: [stationId], references: [id], onDelete: Restrict)
+  code      String // normalised, e.g. BUTTER_CHICKEN_GRAVY
+  name      String
+  isVeg     Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  dishPreps      DishBasePrep[]
+  tickets        KitchenTicket[]
+  availAt        BasePrepOutletAvailability[]
+  brandBasePreps BrandBasePrep[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@index([stationId])
+}
+
+/// R21 sold-out by base - CONFIRMED outlet-wise rule: sold-out status is
+/// stored per outlet, not per brand. This table is keyed by
+/// (outletId, basePrepId) only and deliberately has no brandId column:
+/// marking a base sold out at one outlet (e.g. VEG_MINI at HSR) removes
+/// it at that outlet for every linked brand at once (Bowlful, WrapStreet
+/// and Desi Dabba), while the same base stays available at the other
+/// outlet (Whitefield). Never store sold-out per brand - BrandBasePrep
+/// links brands to a base, it does not carry availability.
+model BasePrepOutletAvailability {
+  id          String    @id @default(cuid())
+  tenantId    String
+  outletId    String
+  outlet      Outlet    @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  basePrepId  String
+  basePrep    BasePrep  @relation(fields: [basePrepId], references: [id], onDelete: Restrict)
+  isSoldOut   Boolean   @default(false)
+  soldOutAt   DateTime?
+  soldOutById String?
+  soldOutBy   User?     @relation("BaseSoldOutBy", fields: [soldOutById], references: [id], onDelete: Restrict)
+  restoredAt  DateTime?
+  reason      String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([outletId, basePrepId])
+  @@index([tenantId, outletId])
+}
+
+// ------------------------------------------------------------------- menu
+
+/// R4 dish per brand. priceOwnSite includes GST, priceApps includes the
+/// app markup (BRD section 11.2). isVeg is DERIVED: a dish is veg only if
+/// ALL its bases are veg (R6, section 11.3) - enforced by DB trigger as
+/// well as app validation. packagingCode blank in the client file stays
+/// null and is flagged NEEDS_REVIEW at import (section 8).
+model Dish {
+  id              String   @id @default(cuid())
+  brandId         String
+  brand           Brand    @relation(fields: [brandId], references: [id], onDelete: Restrict)
+  sku             String // BRD section 8: brand prefix + number
+  name            String
+  priceOwnSite    Decimal  @default(0) @db.Decimal(10, 2)
+  priceApps       Decimal? @db.Decimal(10, 2)
+  packagingCode   String?
+  prepTimeMinutes Int      @default(0) // R7; used by promised-time rule 1
+  isVeg           Boolean  @default(false)
+  isLive          Boolean  @default(true) // file LIVE Y/N (section 8)
+  calories        Int? // Bowlful Fit extension (nullable)
+  proteinGrams    Float? // Bowlful Fit extension (nullable)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  basePreps  DishBasePrep[]
+  orderLines OrderLine[]
+  tickets    KitchenTicket[]
+
+  @@unique([brandId, sku])
+  @@index([brandId])
+}
+
+/// Dish <-> shared base link, with variant (existing extension).
+model DishBasePrep {
+  dishId     String
+  dish       Dish        @relation(fields: [dishId], references: [id], onDelete: Restrict)
+  basePrepId String
+  basePrep   BasePrep    @relation(fields: [basePrepId], references: [id], onDelete: Restrict)
+  variant    BaseVariant @default(REGULAR)
+
+  @@id([dishId, basePrepId, variant])
+  @@index([basePrepId])
+}
+
+/// Brand <-> shared base link (Ananya requirement): a base can be shared
+/// by several brands without duplicating the BasePrep row. Example: ONE
+/// common VEG_MINI BasePrep record with three separate BrandBasePrep
+/// rows pointing at it - one for Bowlful, one for WrapStreet and one
+/// for Desi Dabba. This complements DishBasePrep above (dish -> base):
+/// a brand is linked to the bases it offers here, while each dish still
+/// carries its own DishBasePrep recipe/dish links. Sold-out status is
+/// deliberately NOT on this model - it is stored per outlet, not per
+/// brand, in BasePrepOutletAvailability (outletId + basePrepId).
+/// Tenant is reached through Brand/BasePrep (as with DishBasePrep), so
+/// no tenantId column is duplicated here.
+model BrandBasePrep {
+  id         String   @id @default(cuid())
+  brandId    String
+  brand      Brand    @relation(fields: [brandId], references: [id], onDelete: Restrict)
+  basePrepId String
+  basePrep   BasePrep @relation(fields: [basePrepId], references: [id], onDelete: Restrict)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([brandId, basePrepId])
+  @@index([basePrepId])
+  @@index([brandId])
+}
+
+// ------------------------------------------------------------------ users
+
+/// R1: one login per person, one kitchen (outletId), one role.
+/// outletId is null only for tenant-wide roles (Administrator, Head Chef,
+/// Viewer) who legitimately work across both kitchens (BRD section 6:
+/// Head Chef "Both kitchens"). passwordHash is never stored readable
+/// (BRD section 10); login is POST /api/v1/auth/login (Annexure A.3).
+model User {
+  id           String   @id @default(cuid())
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  outletId     String?
+  outlet       Outlet?  @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  stationId    String? // set for STATION-role screen logins
+  station      Station? @relation(fields: [stationId], references: [id], onDelete: Restrict)
+  email        String
+  passwordHash String
+  fullName     String
+  role         Role
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  ordersCreated    Order[]                      @relation("OrderCreatedBy")
+  ordersHandedOver Order[]                      @relation("OrderHandedOverBy")
+  ordersCancelled  Order[]                      @relation("OrderCancelledBy")
+  ticketsReadied   KitchenTicket[]              @relation("TicketReadyBy")
+  packScans        PackScan[]                   @relation("PackScanBy")
+  handoverAttempts HandoverAttempt[]            @relation("HandoverAttemptBy")
+  brandStops       OutletBrand[]                @relation("OutletBrandStoppedBy")
+  baseSoldOuts     BasePrepOutletAvailability[] @relation("BaseSoldOutBy")
+  importBatches    MenuImportBatch[]            @relation("ImportCreatedBy")
+
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@index([outletId])
+}
+
+/// Platform test QR support (Annexure A.3/A.4). Bowlful is delivery-only
+/// (BRD section 2) so no Bowlful walkthrough uses tables; the model exists
+/// so the fixed platform addresses work tenant-wide.
+model DiningTable {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  outletId  String
+  outlet    Outlet   @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  label     String
+  qrToken   String   @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orders Order[]
+
+  @@unique([outletId, label])
+  @@index([tenantId, outletId])
+}
+
+// ----------------------------------------------------------------- orders
+
+/// One order (single brand - guest page per brand R8; app/phone orders
+/// are keyed per brand store by the order desk R9). Totals are worked out
+/// on the server from OrderLine snapshots (R12, Annexure A.4); a browser
+/// total is never trusted. Promised time: own-site/phone = placedAt +
+/// longest dish prep + 3 min packing; app orders use the app's time
+/// (section 11.1). 4-digit handover code (R11); 3 wrong codes lock the
+/// order (R19, fields below + HandoverAttempt audit rows).
+model Order {
+  id                     String              @id @default(cuid())
+  tenantId               String
+  tenant                 Tenant              @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  outletId               String
+  outlet                 Outlet              @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  brandId                String
+  brand                  Brand               @relation(fields: [brandId], references: [id], onDelete: Restrict)
+  tableId                String? // platform TABLE_QR orders only
+  table                  DiningTable?        @relation(fields: [tableId], references: [id], onDelete: Restrict)
+  orderNumber            String // human number printed on bag label / station slip (section 9)
+  source                 OrderSource
+  sourceApp              String? // normalised app name for APP orders, e.g. SWIGGY
+  appOrderNumber         String? // R9/R10 - unique per (tenant, sourceApp)
+  customerName           String?
+  customerPhone          String?
+  notes                  String?
+  status                 OrderStatus         @default(PLACED)
+  placedAt               DateTime            @default(now())
+  promisedReadyAt        DateTime
+  total                  Decimal             @db.Decimal(10, 2)
+  handoverCode           String              @db.Char(4)
+  failedHandoverAttempts Int                 @default(0)
+  handoverLockedAt       DateTime?
+  readyAt                DateTime? // all tickets READY (R14)
+  packedAt               DateTime? // bag sealed (bag label "packed time", section 9)
+  handedOverAt           DateTime? // R20: readyAt -> handedOverAt duration
+  handedOverById         String?
+  handedOverBy           User?               @relation("OrderHandedOverBy", fields: [handedOverById], references: [id], onDelete: Restrict)
+  cancelledAt            DateTime?
+  cancelReason           CancellationReason?
+  cancelNote             String? // required when reason = OTHER (section 11.5)
+  cancelledById          String?
+  cancelledBy            User?               @relation("OrderCancelledBy", fields: [cancelledById], references: [id], onDelete: Restrict)
+  createdById            String?
+  createdBy              User?               @relation("OrderCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+
+  lines            OrderLine[]
+  tickets          KitchenTicket[]
+  packScans        PackScan[]
+  handoverAttempts HandoverAttempt[]
+
+  @@unique([outletId, orderNumber])
+  @@unique([tenantId, sourceApp, appOrderNumber])
+  @@index([tenantId, outletId, status, promisedReadyAt])
+  @@index([outletId, createdAt])
+  @@index([brandId, createdAt])
+  @@index([status, promisedReadyAt])
+}
+
+/// Server-priced line. Dish facts are snapshotted so later menu edits,
+/// sold-out changes or re-imports never rewrite a placed order's price,
+/// packaging, veg mark or prep time (promised-time rule 1 stays auditable).
+model OrderLine {
+  id              String    @id @default(cuid())
+  orderId         String
+  order           Order     @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  dishId          String
+  dish            Dish      @relation(fields: [dishId], references: [id], onDelete: Restrict)
+  quantity        Int
+  unitPrice       Decimal   @db.Decimal(10, 2) // own-site or app price by source (11.2)
+  lineTotal       Decimal   @db.Decimal(10, 2) // server computed: unitPrice x quantity
+  dishSku         String // snapshot
+  dishName        String // snapshot
+  packagingCode   String? // snapshot (R17/R18)
+  prepTimeMinutes Int // snapshot (R7, rule 1)
+  isVeg           Boolean // snapshot (section 11.3)
+  packedQuantity  Int       @default(0) // R18 scans counted here + PackScan audit
+  packedAt        DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  tickets   KitchenTicket[]
+  packScans PackScan[]
+
+  @@index([orderId])
+  @@index([dishId])
+}
+
+/// One station work unit: a line's use of one base at one station
+/// (R13/R14). The curry screen groups these by basePrep across brands,
+/// ordered by promisedReadyAt (snapshot below keeps the sort cheap at
+/// 150 orders/hour/kitchen, section 10). POST tickets/{id}/ready and
+/// GET kitchen/tickets?station= (Annexure A.3) read/write this table.
+model KitchenTicket {
+  id              String       @id @default(cuid())
+  tenantId        String
+  outletId        String
+  stationId       String
+  station         Station      @relation(fields: [stationId], references: [id], onDelete: Restrict)
+  orderId         String
+  order           Order        @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderLineId     String
+  orderLine       OrderLine    @relation(fields: [orderLineId], references: [id], onDelete: Restrict)
+  dishId          String
+  dish            Dish         @relation(fields: [dishId], references: [id], onDelete: Restrict)
+  basePrepId      String
+  basePrep        BasePrep     @relation(fields: [basePrepId], references: [id], onDelete: Restrict)
+  variant         BaseVariant  @default(REGULAR)
+  quantity        Int
+  promisedReadyAt DateTime // snapshot of Order.promisedReadyAt for R13/R15 sorting
+  status          TicketStatus @default(PENDING)
+  readyAt         DateTime?
+  readyById       String?
+  readyBy         User?        @relation("TicketReadyBy", fields: [readyById], references: [id], onDelete: Restrict)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@unique([orderLineId, basePrepId, variant])
+  @@index([outletId, stationId, status, promisedReadyAt])
+  @@index([orderId])
+}
+
+/// R18 packing audit: every scan/tap at the packing screen, accepted or
+/// refused (wrong order / wrong brand reason recorded, never silently
+/// dropped). accepted scans increment OrderLine.packedQuantity.
+model PackScan {
+  id              String     @id @default(cuid())
+  tenantId        String
+  outletId        String
+  orderId         String
+  order           Order      @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderLineId     String?
+  orderLine       OrderLine? @relation(fields: [orderLineId], references: [id], onDelete: Restrict)
+  scannedDishId   String?
+  scannedSku      String?
+  scannedBrandId  String?
+  isAccepted      Boolean
+  rejectionReason String? // e.g. WRONG_ORDER, WRONG_BRAND, ALREADY_PACKED
+  scannedById     String?
+  scannedBy       User?      @relation("PackScanBy", fields: [scannedById], references: [id], onDelete: Restrict)
+  scannedAt       DateTime   @default(now())
+
+  @@index([orderId, scannedAt])
+}
+
+/// R19 handover audit: every code presented. Three isMatch=false rows lock
+/// the order (Order.failedHandoverAttempts / handoverLockedAt) and the API
+/// alerts the shift lead; a match is required before HANDED_OVER.
+model HandoverAttempt {
+  id            String   @id @default(cuid())
+  orderId       String
+  order         Order    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  codeEntered   String // as presented (may be malformed on a wrong attempt)
+  isMatch       Boolean
+  attemptedById String?
+  attemptedBy   User?    @relation("HandoverAttemptBy", fields: [attemptedById], references: [id], onDelete: Restrict)
+  attemptedAt   DateTime @default(now())
+
+  @@index([orderId, attemptedAt])
+}
+
+// ------------------------------------------------------------ menu import
+
+/// R24/R25 one-time (and repeat) loader, run as a BullMQ background job
+/// behind POST /api/v1/imports/menu (Annexure A.1/A.3). Upserts by natural
+/// keys (brand+sku, tenant+base code) make a second load a no-op for
+/// counts; every row of both sheets is accounted for in MenuImportRow so
+/// the row report totals 40 dishes + 24 bases (section 12.8).
+model MenuImportBatch {
+  id            String           @id @default(cuid())
+  tenantId      String
+  tenant        Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  fileName      String
+  status        MenuImportStatus @default(PENDING)
+  totalDishRows Int              @default(0)
+  totalBaseRows Int              @default(0)
+  insertedCount Int              @default(0)
+  updatedCount  Int              @default(0)
+  skippedCount  Int              @default(0)
+  failedCount   Int              @default(0)
+  summary       Json?
+  createdById   String?
+  createdBy     User?            @relation("ImportCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  rows MenuImportRow[]
+
+  @@index([tenantId, createdAt])
+}
+
+/// One row of ALL_BRANDS or BASE_PREPS with its normalised outcome
+/// (section 8 quirks: casing, station aliases, prep-time formats, blank
+/// packaging/price, veg-mark mismatches, "Thali assembly" placeholders).
+model MenuImportRow {
+  id         String              @id @default(cuid())
+  batchId    String
+  batch      MenuImportBatch     @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  sheetName  String // ALL_BRANDS | BASE_PREPS
+  rowNumber  Int
+  sku        String?
+  brandSlug  String?
+  dishName   String?
+  baseCode   String?
+  status     MenuImportRowStatus
+  message    String?
+  rawData    Json?
+  dishId     String?
+  basePrepId String?
+  createdAt  DateTime            @default(now())
+
+  @@index([batchId, status])
+  @@index([batchId, sheetName])
+}

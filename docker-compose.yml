@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: tableturn-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tableturn
+      POSTGRES_PASSWORD: tableturn
+      POSTGRES_DB: tableturn_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tableturn -d tableturn_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:
